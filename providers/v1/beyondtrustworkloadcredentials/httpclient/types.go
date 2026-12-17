@@ -21,8 +21,10 @@ import "fmt"
 // APIError represents an error response from the BeyondTrust Workload Credentials API.
 type APIError struct {
 	StatusCode int
-	Message    string
-	Path       string
+	// Code is the machine-readable error code from the response body (e.g. "cursor_invalid"), if any.
+	Code    string
+	Message string
+	Path    string
 }
 
 func (e *APIError) Error() string {
@@ -37,6 +39,7 @@ func (e *APIError) Error() string {
 
 // errorResponse represents the structure of an error response from the API.
 type errorResponse struct {
+	Code    string         `json:"code"`
 	Error   string         `json:"error"`
 	Message string         `json:"message"`
 	Details map[string]any `json:"details"`
