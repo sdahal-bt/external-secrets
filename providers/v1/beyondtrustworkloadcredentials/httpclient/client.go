@@ -23,10 +23,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,6 +48,17 @@ const (
 
 	// Maximum response body size to prevent unbounded memory allocation.
 	maxResponseBytes = 10 << 20 // 10 MiB
+
+	// listPageSize is the number of items requested per page of a list. The API accepts up to 1,000; 200 keeps pages small.
+	listPageSize = 200
+
+	// maxListPages bounds a single list read, so a misbehaving server cannot keep the
+	// provider paging forever.
+	maxListPages = 10000
+
+	// errCodeCursorInvalid is returned with HTTP 400 when a list cursor is expired, altered,
+	// issued for a different request, or points to a destroyed row.
+	errCodeCursorInvalid = "cursor_invalid"
 )
 
 // Client represents a client for interacting with BeyondTrust Workload Credentials API.
@@ -205,11 +218,69 @@ func (c *Client) GetSecret(ctx context.Context, name string, folderPath *string)
 	return nil, parseError(body, resp.StatusCode, fmt.Sprintf("%s/%s", path, name))
 }
 
-// GetSecrets fetches a list of secrets at the specified folder path.
+// GetSecrets fetches the complete list of secrets at the specified folder path.
+//
+// The list endpoint is paginated: each response holds at most listPageSize items and a
+// nextCursor that is sent back to get the following page. GetSecrets reads every page and
+// returns the joined list, or an error; it never returns a partial list. A response without
+// nextCursor is the last page, which is also how servers that predate pagination respond.
 func (c *Client) GetSecrets(ctx context.Context, folderPath *string, recursive bool) ([]btwcutil.KVListItem, error) {
 	path := formatPath(folderPath)
 
-	endpoint := fmt.Sprintf("%s/static", c.baseURL.String())
+	items := []btwcutil.KVListItem{}
+	seen := map[string]bool{}
+	cursor := ""
+	restarted := false
+
+	for page := 1; ; page++ {
+		if page > maxListPages {
+			return nil, fmt.Errorf("failed to list secrets at %q: more than %d pages", path, maxListPages)
+		}
+
+		pageItems, next, err := c.listSecretsPage(ctx, folderPath, recursive, cursor)
+		if err != nil {
+			var apiErr *APIError
+			isAPIErr := errors.As(err, &apiErr)
+
+			// The cursor expired, was rejected, or points to a destroyed row: read the list
+			// again from the first page, once.
+			if isAPIErr && apiErr.StatusCode == http.StatusBadRequest && apiErr.Code == errCodeCursorInvalid && !restarted {
+				restarted = true
+				items = []btwcutil.KVListItem{}
+				seen = map[string]bool{}
+				cursor = ""
+				page = 0
+				continue
+			}
+
+			// A 404 on the first page means the folder does not exist, which callers treat as
+			// "no secrets". On a later page the folder disappeared mid-read, so the list is
+			// incomplete: do not expose the 404 to callers.
+			if isAPIErr && apiErr.StatusCode == http.StatusNotFound && cursor != "" {
+				return nil, fmt.Errorf("failed to list secrets at %q: folder not found on page %d, list is incomplete", path, page)
+			}
+
+			return nil, err
+		}
+
+		items = append(items, pageItems...)
+
+		// A short or empty page is not the end of the list; only a missing cursor is.
+		if next == "" {
+			return items, nil
+		}
+		if seen[next] {
+			return nil, fmt.Errorf("failed to list secrets at %q: server returned a repeated cursor", path)
+		}
+		seen[next] = true
+		cursor = next
+	}
+}
+
+// listSecretsPage fetches one page of the secret list and returns its items and the cursor
+// of the next page, which is empty on the last page.
+func (c *Client) listSecretsPage(ctx context.Context, folderPath *string, recursive bool, cursor string) ([]btwcutil.KVListItem, string, error) {
+	path := formatPath(folderPath)
 
 	// The list endpoint uses "path" (GET /static?path=...) per the API spec,
 	// while the single-secret endpoint uses "folder". These are intentionally different parameter names.
@@ -220,53 +291,55 @@ func (c *Client) GetSecrets(ctx context.Context, folderPath *string, recursive b
 	if recursive {
 		params.Set("recursive", "true")
 	}
-
-	// Add query string if there are parameters
-	if len(params) > 0 {
-		endpoint += "?" + params.Encode()
+	params.Set("pageSize", strconv.Itoa(listPageSize))
+	if cursor != "" {
+		params.Set("cursor", cursor)
 	}
+
+	endpoint := fmt.Sprintf("%s/static?%s", c.baseURL.String(), params.Encode())
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+		return nil, "", fmt.Errorf("failed to create request: %w", err)
 	}
 
 	c.setHeaders(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list secrets: %w", err)
+		return nil, "", fmt.Errorf("failed to list secrets: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		return nil, "", fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	if resp.StatusCode == http.StatusOK {
-		var listResp struct {
-			Data  []btwcutil.KVListItem `json:"data"`
-			Error string                `json:"error,omitempty"`
-		}
-		if err := json.Unmarshal(body, &listResp); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal list response: %w", err)
-		}
-
-		// Check for API error in response body even with 200 status
-		if listResp.Error != "" {
-			return nil, fmt.Errorf("beyondtrust API error: %s", listResp.Error)
-		}
-
-		// Empty folder is valid - return empty list
-		if len(listResp.Data) == 0 {
-			return []btwcutil.KVListItem{}, nil
-		}
-
-		return listResp.Data, nil
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", parseError(body, resp.StatusCode, path)
 	}
 
-	return nil, parseError(body, resp.StatusCode, path)
+	var listResp struct {
+		Data       []btwcutil.KVListItem `json:"data"`
+		NextCursor *string               `json:"nextCursor,omitempty"`
+		Error      string                `json:"error,omitempty"`
+	}
+	if err := json.Unmarshal(body, &listResp); err != nil {
+		return nil, "", fmt.Errorf("failed to unmarshal list response: %w", err)
+	}
+
+	// Check for API error in response body even with 200 status
+	if listResp.Error != "" {
+		return nil, "", fmt.Errorf("beyondtrust API error: %s", listResp.Error)
+	}
+
+	next := ""
+	if listResp.NextCursor != nil {
+		next = *listResp.NextCursor
+	}
+
+	return listResp.Data, next, nil
 }
 
 // GenerateDynamicSecret calls the dynamic secret generation endpoint.
@@ -358,8 +431,11 @@ func parseError(body []byte, statusCode int, path string) error {
 	if err := json.Unmarshal(body, &errResp); err == nil {
 		var msg strings.Builder
 
-		if errResp.Error != "" {
+		switch {
+		case errResp.Error != "":
 			msg.WriteString(errResp.Error)
+		case errResp.Code != "":
+			msg.WriteString(errResp.Code)
 		}
 
 		if errResp.Message != "" {
@@ -381,6 +457,7 @@ func parseError(body []byte, statusCode int, path string) error {
 		if msg.Len() > 0 {
 			return &APIError{
 				StatusCode: statusCode,
+				Code:       errResp.Code,
 				Message:    fmt.Sprintf("API error (HTTP %d): %s at path %q (see %s)", statusCode, msg.String(), path, apiDocsURL),
 				Path:       path,
 			}

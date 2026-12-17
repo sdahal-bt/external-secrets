@@ -125,6 +125,8 @@ data:
 
 You can extract multiple secrets from a folder by using `dataFrom.find`.
 
+`find` lists the folder and its subfolders page by page and reads every page before syncing. If any page fails, the sync fails and the target Kubernetes secret keeps its last synced contents; a partial list is never applied.
+
 Given a folder `eso/static` with these secrets:
 - `anotherSecret`: `{"someKey": "value1"}`
 - `mySecret`: `{"myKey": "value2", "someKey": "value3"}`
